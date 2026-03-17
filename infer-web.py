@@ -1,11 +1,15 @@
 import os
 import sys
+import pathlib
 from dotenv import load_dotenv
 
 now_dir = os.getcwd()
+REPO_ROOT = pathlib.Path(now_dir).resolve()
+now_dir = str(REPO_ROOT)
 sys.path.append(now_dir)
 load_dotenv()
 from infer.modules.vc.modules import VC
+from infer.modules.vc.utils import get_index_path_from_model
 from infer.modules.uvr5.modules import uvr
 from infer.lib.train.process_ckpt import (
     change_info,
@@ -21,7 +25,6 @@ import numpy as np
 import gradio as gr
 import faiss
 import fairseq
-import pathlib
 import json
 from time import sleep
 from subprocess import Popen
@@ -38,6 +41,100 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 
 logger = logging.getLogger(__name__)
 
+MAC_PLACEHOLDERS = {
+    "audio": "/Users/yourname/Downloads/example.wav",
+    "index": "/Users/yourname/Downloads/example.index",
+    "dir": "/Users/yourname/Downloads/input_audio_dir",
+    "model": "/Users/yourname/Downloads/example_model.pth",
+}
+WINDOWS_PLACEHOLDERS = {
+    r"C:\Users\Desktop\audio_example.wav",
+    r"C:\Users\Desktop\model_example.index",
+    r"C:\Users\Desktop\input_vocal_dir",
+}
+PLACEHOLDER_STRINGS = set(MAC_PLACEHOLDERS.values()) | WINDOWS_PLACEHOLDERS
+
+
+def _clean_input(value):
+    if value is None:
+        return ""
+    cleaned = str(value).strip().strip('"').strip("'")
+    if cleaned in PLACEHOLDER_STRINGS:
+        return ""
+    return cleaned
+
+
+def normalize_path(path_str):
+    cleaned = _clean_input(path_str)
+    if not cleaned:
+        return ""
+    expanded = os.path.expanduser(os.path.expandvars(cleaned))
+    if not expanded or expanded in PLACEHOLDER_STRINGS:
+        return ""
+    try:
+        path_obj = pathlib.Path(expanded)
+        if not path_obj.is_absolute():
+            path_obj = (REPO_ROOT / path_obj).resolve(strict=False)
+        else:
+            path_obj = pathlib.Path(os.path.realpath(str(path_obj)))
+        normalized = os.path.normpath(str(path_obj))
+    except Exception:
+        normalized = os.path.normpath(os.path.join(str(REPO_ROOT), expanded))
+    return normalized
+
+
+def resolve_audio_path(audio_path):
+    return normalize_path(audio_path)
+
+
+def resolve_index_path(text_value, dropdown_value):
+    primary = normalize_path(text_value)
+    if primary:
+        return primary
+    secondary = normalize_path(dropdown_value)
+    return secondary
+
+
+def validate_model_path(model_choice, manual_override):
+    manual_resolved = normalize_path(manual_override)
+    if manual_resolved:
+        candidate = manual_resolved
+    else:
+        cleaned_choice = _clean_input(model_choice)
+        if not cleaned_choice:
+            return False, "", "No model selected."
+        base_root = weight_root or os.path.join(now_dir, "assets/weights")
+        candidate = normalize_path(os.path.join(base_root, cleaned_choice))
+    if not candidate:
+        return False, "", "Model path is empty."
+    if not os.path.exists(candidate):
+        return False, candidate, f"Model file not found: {candidate}"
+    if not candidate.endswith(".pth"):
+        return False, candidate, "Model checkpoint must be a .pth file."
+    return True, candidate, "Model path validated."
+
+
+def validate_audio_path(audio_path):
+    resolved = resolve_audio_path(audio_path)
+    if not resolved:
+        return False, "", "Audio path is empty."
+    if not os.path.exists(resolved):
+        return False, resolved, f"Audio file not found: {resolved}"
+    if os.path.isdir(resolved):
+        return False, resolved, "Audio path points to a directory."
+    return True, resolved, "Audio path validated."
+
+
+def validate_index_path(index_path):
+    resolved = normalize_path(index_path)
+    if not resolved:
+        return True, "", "Index optional."
+    if not os.path.exists(resolved):
+        return False, resolved, f"Index file not found: {resolved}"
+    if not resolved.endswith(".index"):
+        return False, resolved, "Index file must end with .index."
+    return True, resolved, "Index path validated."
+
 tmp = os.path.join(now_dir, "TEMP")
 shutil.rmtree(tmp, ignore_errors=True)
 shutil.rmtree("%s/runtime/Lib/site-packages/infer_pack" % (now_dir), ignore_errors=True)
@@ -51,7 +148,411 @@ torch.manual_seed(114514)
 
 
 config = Config()
+if "mps" in str(config.device).lower():
+    if os.environ.get("PYTORCH_ENABLE_MPS_FALLBACK") != "1":
+        os.environ["PYTORCH_ENABLE_MPS_FALLBACK"] = "1"
+        logger.warning(
+            "MPS device detected. Enabling PYTORCH_ENABLE_MPS_FALLBACK so unsupported ops fall back to CPU."
+        )
+    logger.warning(
+        "PyTorch on MPS does not implement all ops used by Hubert. Falling back to CPU for inference."
+    )
+    config.device = "cpu"
+    config.instead = "cpu"
+    config.is_half = False
 vc = VC(config)
+
+
+def collect_diagnostics(audio_path="", index_path="", pitch_extractor=""):
+    runtime_state = vc.get_runtime_state()
+    audio_resolved = normalize_path(audio_path)
+    index_resolved = normalize_path(index_path)
+    diagnostics = {
+        "cwd_reported": os.getcwd(),
+        "normalized_repo_root": str(REPO_ROOT),
+        "model_path": runtime_state.get("model_path"),
+        "model_loaded": runtime_state.get("model_loaded"),
+        "pipeline_ready": runtime_state.get("pipeline_ready"),
+        "hubert_loaded": runtime_state.get("hubert_loaded"),
+        "rmvpe_loaded": runtime_state.get("rmvpe_loaded"),
+        "last_exception": runtime_state.get("last_exception"),
+        "audio_path": audio_resolved,
+        "audio_path_exists": os.path.exists(audio_resolved)
+        if audio_resolved
+        else False,
+        "index_path": index_resolved,
+        "index_path_exists": os.path.exists(index_resolved)
+        if index_resolved
+        else False,
+        "pitch_extractor": pitch_extractor,
+    }
+    return diagnostics
+
+
+def load_selected_model(model_choice, manual_model_path):
+    ok, resolved_path, validation_message = validate_model_path(
+        model_choice, manual_model_path
+    )
+    if not ok:
+        diagnostics = collect_diagnostics()
+        diagnostics["model_validation_message"] = validation_message
+        return {
+            "ok": False,
+            "message": validation_message,
+            "resolved_model_path": resolved_path,
+            "diagnostics": diagnostics,
+        }
+    model_metadata = None
+    try:
+        model_metadata = vc.load_model_by_path(resolved_path)
+        message = f"Model loaded successfully: {os.path.basename(resolved_path)}"
+        ok = True
+    except Exception:
+        logger.error("Failed to load model %s", resolved_path)
+        message = "Model loading failed. See debug panel for details."
+        ok = False
+    diagnostics = collect_diagnostics()
+    diagnostics["model_validation_message"] = validation_message
+    diagnostics["resolved_model_path"] = resolved_path
+    return {
+        "ok": ok,
+        "message": message,
+        "resolved_model_path": resolved_path,
+        "diagnostics": diagnostics,
+        "metadata": model_metadata,
+    }
+
+
+DEFAULT_INFERENCE_STATE = {
+    "model_path": "",
+    "model_loaded": False,
+    "audio_path": "",
+    "audio_valid": False,
+    "audio_message": "Audio path not set.",
+    "index_path": "",
+    "index_valid": True,
+    "index_message": "Index optional.",
+    "index_text": "",
+    "index_dropdown": "",
+    "pitch_extractor": "rmvpe",
+    "status_message": "Select and load a model.",
+}
+
+
+def build_status_summary(state):
+    model_path = state.get("model_path") or "None selected"
+    loaded = "Loaded" if state.get("model_loaded") else "Not loaded"
+    pitch = state.get("pitch_extractor") or "rmvpe"
+    audio_path = state.get("audio_path") or "Not set"
+    if not state.get("audio_path"):
+        audio_status = "not set"
+    else:
+        audio_status = "valid" if state.get("audio_valid") else "invalid"
+    index_path = state.get("index_path") or "Not used"
+    if state.get("index_path"):
+        index_status = "valid" if state.get("index_valid") else "invalid"
+    else:
+        index_status = "not used"
+    status_message = state.get("status_message") or ""
+    lines = [
+        f"**Model**: {model_path} ({loaded})",
+        f"**Pitch extractor**: {pitch}",
+        f"**Audio path**: {audio_path} ({audio_status})",
+        f"**Index path**: {index_path} ({index_status})",
+    ]
+    if status_message:
+        lines.append(f"**Status**: {status_message}")
+    return "\n".join(lines)
+
+
+def update_status_state(state, **updates):
+    new_state = dict(DEFAULT_INFERENCE_STATE)
+    if state:
+        new_state.update(state)
+    for key, value in updates.items():
+        if value is not None:
+            new_state[key] = value
+    summary = build_status_summary(new_state)
+    return summary, new_state
+
+
+def process_audio_input(audio_value, state):
+    valid, resolved, message = validate_audio_path(audio_value)
+    updates = {
+        "audio_path": resolved,
+        "audio_valid": valid,
+        "audio_message": message,
+    }
+    summary, new_state = update_status_state(state, **updates)
+    diagnostics = collect_diagnostics(
+        audio_path=resolved,
+        index_path=new_state.get("index_path"),
+        pitch_extractor=new_state.get("pitch_extractor"),
+    )
+    diagnostics["audio_validation_message"] = message
+    return summary, diagnostics, new_state
+
+
+def process_index_input(text_value, dropdown_value, state):
+    text_resolved = normalize_path(text_value)
+    dropdown_resolved = normalize_path(dropdown_value)
+    effective_path = text_resolved or dropdown_resolved
+    valid, resolved, message = validate_index_path(effective_path)
+    updates = {
+        "index_text": text_value or "",
+        "index_dropdown": dropdown_value or "",
+        "index_path": resolved,
+        "index_valid": valid,
+        "index_message": message,
+    }
+    summary, new_state = update_status_state(state, **updates)
+    diagnostics = collect_diagnostics(
+        audio_path=new_state.get("audio_path"),
+        index_path=resolved,
+        pitch_extractor=new_state.get("pitch_extractor"),
+    )
+    diagnostics["index_validation_message"] = message
+    return summary, diagnostics, new_state
+
+
+def process_pitch_change(pitch_value, state):
+    updates = {"pitch_extractor": pitch_value or DEFAULT_INFERENCE_STATE["pitch_extractor"]}
+    summary, new_state = update_status_state(state, **updates)
+    diagnostics = collect_diagnostics(
+        audio_path=new_state.get("audio_path"),
+        index_path=new_state.get("index_path"),
+        pitch_extractor=new_state.get("pitch_extractor"),
+    )
+    return summary, diagnostics, new_state
+
+
+def handle_model_load_ui(model_choice, manual_path, state):
+    result = load_selected_model(model_choice, manual_path)
+    updates = {
+        "model_loaded": result["ok"],
+        "model_path": result["resolved_model_path"] if result["ok"] else "",
+        "status_message": result["message"],
+    }
+    summary, new_state = update_status_state(state, **updates)
+    diagnostics = result["diagnostics"]
+    if result["ok"]:
+        diagnostics["model_status"] = "loaded"
+    else:
+        diagnostics["model_status"] = "error"
+    slider_update = {
+        "visible": False,
+        "value": 0,
+        "__type__": "update",
+    }
+    metadata = result.get("metadata") or {}
+    if result["ok"] and metadata:
+        slider_update.update(
+            {
+                "visible": True,
+                "maximum": metadata.get("n_spk", 2333),
+                "minimum": 0,
+                "step": 1,
+                "value": 0,
+                "interactive": True,
+            }
+        )
+    visible = vc.if_f0 not in (0, None)
+    protect0_update = {"visible": visible, "__type__": "update"}
+    protect1_update = {"visible": visible, "__type__": "update"}
+    detected_index = ""
+    resolved_model = result.get("resolved_model_path")
+    if result["ok"] and resolved_model:
+        detected_index = get_index_path_from_model(os.path.basename(resolved_model)) or ""
+    dropdown_single = gr.update()
+    dropdown_batch = gr.update()
+    if detected_index and not (state and state.get("index_text")):
+        dropdown_single = {"value": detected_index, "__type__": "update"}
+        dropdown_batch = {"value": detected_index, "__type__": "update"}
+        new_state["index_dropdown"] = detected_index
+        new_state["index_path"] = detected_index
+        new_state["index_valid"] = True
+        new_state["index_message"] = "Index auto-selected."
+        summary = build_status_summary(new_state)
+        diagnostics["auto_index"] = detected_index
+    return (
+        summary,
+        result["message"],
+        diagnostics,
+        new_state,
+        slider_update,
+        protect0_update,
+        protect1_update,
+        dropdown_single,
+        dropdown_batch,
+    )
+
+
+def handle_clear_state_primary(state, current_pitch):
+    vc.clear_loaded_model(clear_hubert=True)
+    base_state = dict(DEFAULT_INFERENCE_STATE)
+    if current_pitch:
+        base_state["pitch_extractor"] = current_pitch
+    summary, new_state = update_status_state(
+        base_state, status_message="State cleared. Load a model to continue."
+    )
+    diagnostics = collect_diagnostics(
+        audio_path=new_state.get("audio_path"),
+        index_path=new_state.get("index_path"),
+        pitch_extractor=new_state.get("pitch_extractor"),
+    )
+    diagnostics["status"] = "cleared"
+    slider_update = {
+        "visible": False,
+        "value": 0,
+        "__type__": "update",
+    }
+    sid_update = {"value": None, "__type__": "update"}
+    textbox_update = {"value": "", "__type__": "update"}
+    dropdown_update = {"value": None, "__type__": "update"}
+    return (
+        sid_update,
+        dict(textbox_update),
+        dict(textbox_update),
+        dict(textbox_update),
+        dropdown_update,
+        "",
+        None,
+        summary,
+        "State cleared. Model unloaded.",
+        diagnostics,
+        new_state,
+        slider_update,
+    )
+
+
+def clear_batch_indices():
+    textbox_update = {"value": "", "__type__": "update"}
+    dropdown_update = {"value": None, "__type__": "update"}
+    return textbox_update, dropdown_update
+
+
+def handle_test_paths(audio_value, index_text, index_dropdown, state):
+    _, diag_audio, state_after_audio = process_audio_input(audio_value, state)
+    _, diag_index, state_after_index = process_index_input(
+        index_text, index_dropdown, state_after_audio
+    )
+    diag_index["audio_validation_message"] = diag_audio.get("audio_validation_message")
+    messages = []
+    if not state_after_index.get("model_loaded"):
+        messages.append("Model is not loaded.")
+    if state_after_index.get("audio_valid"):
+        messages.append("Audio path looks good.")
+    else:
+        messages.append(state_after_index.get("audio_message", "Audio path issue."))
+    if state_after_index.get("index_valid"):
+        if state_after_index.get("index_path"):
+            messages.append("Optional index path looks good.")
+        else:
+            messages.append("Index path not provided (will run without it).")
+    else:
+        messages.append(state_after_index.get("index_message", "Index path issue."))
+    combined_message = "\n".join(messages)
+    summary, final_state = update_status_state(
+        state_after_index, status_message=combined_message
+    )
+    diagnostics = diag_index
+    diagnostics["test_paths_message"] = combined_message
+    return summary, combined_message, diagnostics, final_state
+
+
+def handle_single_inference(
+    sid,
+    input_audio_path,
+    f0_up_key,
+    f0_file,
+    f0_method,
+    file_index_text,
+    file_index_dropdown,
+    index_rate,
+    filter_radius,
+    resample_sr,
+    rms_mix_rate,
+    protect,
+    state,
+):
+    current_state = state or dict(DEFAULT_INFERENCE_STATE)
+    resolved_index_candidate = resolve_index_path(file_index_text, file_index_dropdown)
+    valid_index, resolved_index, index_message = validate_index_path(
+        resolved_index_candidate
+    )
+    audio_valid, resolved_audio, audio_message = validate_audio_path(input_audio_path)
+    dropdown_effective = (
+        ""
+        if resolved_index
+        else normalize_path(file_index_dropdown)
+    )
+    new_state_updates = {
+        "audio_path": resolved_audio,
+        "audio_valid": audio_valid,
+        "audio_message": audio_message,
+        "index_path": resolved_index,
+        "index_valid": valid_index,
+        "index_message": index_message,
+    }
+    summary, new_state = update_status_state(current_state, **new_state_updates)
+    diagnostics = collect_diagnostics(
+        audio_path=resolved_audio,
+        index_path=resolved_index,
+        pitch_extractor=new_state.get("pitch_extractor"),
+    )
+    diagnostics["audio_validation_message"] = audio_message
+    diagnostics["index_validation_message"] = index_message
+    if not vc.is_ready():
+        message = "Model is not loaded. Use Load Model before converting."
+        summary, new_state = update_status_state(new_state, status_message=message)
+        return message, None, summary, message, diagnostics, new_state
+    if not audio_valid:
+        summary, new_state = update_status_state(new_state, status_message=audio_message)
+        return audio_message, None, summary, audio_message, diagnostics, new_state
+    if not valid_index:
+        summary, new_state = update_status_state(new_state, status_message=index_message)
+        return index_message, None, summary, index_message, diagnostics, new_state
+    try:
+        info, audio_result = vc.vc_single(
+            sid,
+            resolved_audio,
+            f0_up_key,
+            f0_file,
+            f0_method,
+            resolved_index,
+            dropdown_effective,
+            index_rate,
+            filter_radius,
+            resample_sr,
+            rms_mix_rate,
+            protect,
+        )
+        message = info
+        summary, new_state = update_status_state(new_state, status_message=message)
+        diagnostics = collect_diagnostics(
+            audio_path=resolved_audio,
+            index_path=resolved_index,
+            pitch_extractor=new_state.get("pitch_extractor"),
+        )
+        diagnostics["last_inference"] = message
+        audio_output = (
+            audio_result
+            if audio_result
+            and isinstance(audio_result, (tuple, list))
+            and all(part is not None for part in audio_result)
+            else None
+        )
+        return info, audio_output, summary, message, diagnostics, new_state
+    except Exception:
+        logger.exception("Inference failed")
+        message = "Inference failed. Check diagnostics."
+        summary, new_state = update_status_state(new_state, status_message=message)
+        diagnostics = collect_diagnostics(
+            audio_path=resolved_audio,
+            index_path=resolved_index,
+            pitch_extractor=new_state.get("pitch_extractor"),
+        )
+        return message, None, summary, message, diagnostics, new_state
 
 
 if config.dml == True:
@@ -64,7 +565,7 @@ if config.dml == True:
     fairseq.modules.grad_multiply.GradMultiply.forward = forward_dml
 i18n = I18nAuto()
 logger.info(i18n)
-# 判断是否有能用来训练和加速推理的N卡
+# Detect whether any NVIDIA GPU is available for training/acceleration
 ngpu = torch.cuda.device_count()
 gpu_infos = []
 mem = []
@@ -99,8 +600,7 @@ if torch.cuda.is_available() or ngpu != 0:
                 "6000",
             ]
         ):
-            # A10#A100#V100#A40#P40#M40#K80#A4500
-            if_gpu_ok = True  # 至少有一张能用的N卡
+            if_gpu_ok = True  # found a supported GPU
             gpu_infos.append("%s\t%s" % (i, gpu_name))
             mem.append(
                 int(
@@ -115,7 +615,7 @@ if if_gpu_ok and len(gpu_infos) > 0:
     gpu_info = "\n".join(gpu_infos)
     default_batch_size = min(mem) // 2
 else:
-    gpu_info = i18n("很遗憾您这没有能用的显卡来支持您训练")
+    gpu_info = i18n("No compatible NVIDIA GPU detected.")
     default_batch_size = 1
 gpus = "-".join([i[0] for i in gpu_infos])
 
@@ -135,23 +635,28 @@ weight_uvr5_root = os.getenv("weight_uvr5_root")
 index_root = os.getenv("index_root")
 outside_index_root = os.getenv("outside_index_root")
 
-names = []
-for name in os.listdir(weight_root):
-    if name.endswith(".pth"):
-        names.append(name)
-index_paths = []
+
+def find_model_choices():
+    search_root = weight_root or os.path.join(now_dir, "assets/weights")
+    if not search_root or not os.path.exists(search_root):
+        return []
+    return sorted([name for name in os.listdir(search_root) if name.endswith(".pth")])
 
 
-def lookup_indices(index_root):
-    global index_paths
-    for root, dirs, files in os.walk(index_root, topdown=False):
-        for name in files:
-            if name.endswith(".index") and "trained" not in name:
-                index_paths.append("%s/%s" % (root, name))
+def gather_index_paths():
+    paths = set()
+    for root_dir in [index_root, outside_index_root]:
+        if not root_dir or not os.path.exists(root_dir):
+            continue
+        for root, _, files in os.walk(root_dir, topdown=False):
+            for name in files:
+                if name.endswith(".index") and "trained" not in name:
+                    paths.add(os.path.normpath(os.path.join(root, name)))
+    return sorted(paths)
 
 
-lookup_indices(index_root)
-lookup_indices(outside_index_root)
+names = find_model_choices()
+index_paths = gather_index_paths()
 uvr5_names = []
 for name in os.listdir(weight_uvr5_root):
     if name.endswith(".pth") or "onnx" in name:
@@ -159,23 +664,23 @@ for name in os.listdir(weight_uvr5_root):
 
 
 def change_choices():
-    names = []
-    for name in os.listdir(weight_root):
-        if name.endswith(".pth"):
-            names.append(name)
-    index_paths = []
-    for root, dirs, files in os.walk(index_root, topdown=False):
-        for name in files:
-            if name.endswith(".index") and "trained" not in name:
-                index_paths.append("%s/%s" % (root, name))
-    return {"choices": sorted(names), "__type__": "update"}, {
-        "choices": sorted(index_paths),
+    model_choices = find_model_choices()
+    index_choices = gather_index_paths()
+    return {"choices": sorted(model_choices), "__type__": "update"}, {
+        "choices": index_choices,
         "__type__": "update",
     }
 
 
-def clean():
-    return {"value": "", "__type__": "update"}
+def refresh_index_dropdowns():
+    index_choices = gather_index_paths()
+    update_payload = {"choices": index_choices, "__type__": "update"}
+    return dict(update_payload), dict(update_payload)
+
+
+def refresh_all_lists():
+    model_update, index_update = change_choices()
+    return model_update, dict(index_update), dict(index_update)
 
 
 def export_onnx(ModelPath, ExportedPath):
@@ -202,8 +707,7 @@ def if_done(done, p):
 
 def if_done_multi(done, ps):
     while 1:
-        # poll==None代表进程未结束
-        # 只要有一个进程未结束都不停
+        # Keep waiting while any subprocess is still running
         flag = 1
         for p in ps:
             if p.poll() is None:
@@ -233,7 +737,7 @@ def preprocess_dataset(trainset_dir, exp_dir, sr, n_p):
     logger.info("Execute: " + cmd)
     # , stdin=PIPE, stdout=PIPE,stderr=PIPE,cwd=now_dir
     p = Popen(cmd, shell=True)
-    # 煞笔gr, popen read都非得全跑完了再一次性读取, 不用gr就正常读一句输出一句;只能额外弄出一个文本流定时读
+    # Gradio buffers subprocess output; continuously read the log file instead.
     done = [False]
     threading.Thread(
         target=if_done,
@@ -276,7 +780,7 @@ def extract_f0_feature(gpus, n_p, f0method, if_f0, exp_dir, version19, gpus_rmvp
             p = Popen(
                 cmd, shell=True, cwd=now_dir
             )  # , stdin=PIPE, stdout=PIPE,stderr=PIPE
-            # 煞笔gr, popen read都非得全跑完了再一次性读取, 不用gr就正常读一句输出一句;只能额外弄出一个文本流定时读
+            # Gradio buffers subprocess output; stream by reading the log file.
             done = [False]
             threading.Thread(
                 target=if_done,
@@ -308,7 +812,7 @@ def extract_f0_feature(gpus, n_p, f0method, if_f0, exp_dir, version19, gpus_rmvp
                         cmd, shell=True, cwd=now_dir
                     )  # , shell=True, stdin=PIPE, stdout=PIPE, stderr=PIPE, cwd=now_dir
                     ps.append(p)
-                # 煞笔gr, popen read都非得全跑完了再一次性读取, 不用gr就正常读一句输出一句;只能额外弄出一个文本流定时读
+                # Gradio buffers subprocess output; stream by reading the log file.
                 done = [False]
                 threading.Thread(
                     target=if_done_multi,  #
@@ -344,7 +848,7 @@ def extract_f0_feature(gpus, n_p, f0method, if_f0, exp_dir, version19, gpus_rmvp
             log = f.read()
         logger.info(log)
         yield log
-    # 对不同part分别开多进程
+    # Launch multiple processes for different dataset splits
     """
     n_part=int(sys.argv[1])
     i_part=int(sys.argv[2])
@@ -374,7 +878,7 @@ def extract_f0_feature(gpus, n_p, f0method, if_f0, exp_dir, version19, gpus_rmvp
             cmd, shell=True, cwd=now_dir
         )  # , shell=True, stdin=PIPE, stdout=PIPE, stderr=PIPE, cwd=now_dir
         ps.append(p)
-    # 煞笔gr, popen read都非得全跑完了再一次性读取, 不用gr就正常读一句输出一句;只能额外弄出一个文本流定时读
+    # Gradio buffers subprocess output; stream by reading the log file.
     done = [False]
     threading.Thread(
         target=if_done_multi,
@@ -478,7 +982,7 @@ def click_train(
     if_save_every_weights18,
     version19,
 ):
-    # 生成filelist
+    # Generate the training file list
     exp_dir = "%s/logs/%s" % (now_dir, exp_dir1)
     os.makedirs(exp_dir, exist_ok=True)
     gt_wavs_dir = "%s/0_gt_wavs" % (exp_dir)
@@ -545,7 +1049,7 @@ def click_train(
     with open("%s/filelist.txt" % exp_dir, "w") as f:
         f.write("\n".join(opt))
     logger.debug("Write filelist done")
-    # 生成config#无需生成config
+    # Prepare config if missing
     # cmd = python_cmd + " train_nsf_sim_cache_sid_load_pretrain.py -e mi-test -sr 40k -f0 1 -bs 4 -g 0 -te 10 -se 5 -pg pretrained/f0G40k.pth -pd pretrained/f0D40k.pth -l 1 -c 0"
     logger.info("Use gpus: %s", str(gpus16))
     if pretrained_G14 == "":
@@ -581,9 +1085,9 @@ def click_train(
                 save_epoch10,
                 "-pg %s" % pretrained_G14 if pretrained_G14 != "" else "",
                 "-pd %s" % pretrained_D15 if pretrained_D15 != "" else "",
-                1 if if_save_latest13 == i18n("是") else 0,
-                1 if if_cache_gpu17 == i18n("是") else 0,
-                1 if if_save_every_weights18 == i18n("是") else 0,
+                1 if if_save_latest13 == i18n("Yes") else 0,
+                1 if if_cache_gpu17 == i18n("Yes") else 0,
+                1 if if_save_every_weights18 == i18n("Yes") else 0,
                 version19,
             )
         )
@@ -600,16 +1104,16 @@ def click_train(
                 save_epoch10,
                 "-pg %s" % pretrained_G14 if pretrained_G14 != "" else "",
                 "-pd %s" % pretrained_D15 if pretrained_D15 != "" else "",
-                1 if if_save_latest13 == i18n("是") else 0,
-                1 if if_cache_gpu17 == i18n("是") else 0,
-                1 if if_save_every_weights18 == i18n("是") else 0,
+                1 if if_save_latest13 == i18n("Yes") else 0,
+                1 if if_cache_gpu17 == i18n("Yes") else 0,
+                1 if if_save_every_weights18 == i18n("Yes") else 0,
                 version19,
             )
         )
     logger.info("Execute: " + cmd)
     p = Popen(cmd, shell=True, cwd=now_dir)
     p.wait()
-    return "训练结束, 您可查看控制台训练日志或实验文件夹下的train.log"
+    return "Training complete. Review the console log or logs/<experiment>/train.log for details."
 
 
 # but4.click(train_index, [exp_dir1], info3)
@@ -623,10 +1127,10 @@ def train_index(exp_dir1, version19):
         else "%s/3_feature768" % (exp_dir)
     )
     if not os.path.exists(feature_dir):
-        return "请先进行特征提取!"
+        return "Please extract features first!"
     listdir_res = list(os.listdir(feature_dir))
     if len(listdir_res) == 0:
-        return "请先进行特征提取！"
+        return "Please extract features first!"
     infos = []
     npys = []
     for name in sorted(listdir_res):
@@ -684,7 +1188,7 @@ def train_index(exp_dir1, version19):
         % (exp_dir, n_ivf, index_ivf.nprobe, exp_dir1, version19),
     )
     infos.append(
-        "成功构建索引 added_IVF%s_Flat_nprobe_%s_%s_%s.index"
+        "Successfully built index added_IVF%s_Flat_nprobe_%s_%s_%s.index"
         % (n_ivf, index_ivf.nprobe, exp_dir1, version19)
     )
     try:
@@ -702,12 +1206,12 @@ def train_index(exp_dir1, version19):
                 version19,
             ),
         )
-        infos.append("链接索引到外部-%s" % (outside_index_root))
+        infos.append("Linked index to external folder %s" % (outside_index_root))
     except:
-        infos.append("链接索引到外部-%s失败" % (outside_index_root))
+        infos.append("Failed to link index to external folder %s" % (outside_index_root))
 
     # faiss.write_index(index, '%s/added_IVF%s_Flat_FastScan_%s.index'%(exp_dir,n_ivf,version19))
-    # infos.append("成功构建索引，added_IVF%s_Flat_FastScan_%s.index"%(n_ivf,version19))
+    # infos.append("Successfully built added_IVF%s_Flat_FastScan_%s.index"%(n_ivf,version19))
     yield "\n".join(infos)
 
 
@@ -738,12 +1242,12 @@ def train1key(
         infos.append(strr)
         return "\n".join(infos)
 
-    # step1:处理数据
-    yield get_info_str(i18n("step1:正在处理数据"))
+    # Step 1: preprocess data
+    yield get_info_str(i18n("Step 1: preprocessing dataset"))
     [get_info_str(_) for _ in preprocess_dataset(trainset_dir4, exp_dir1, sr2, np7)]
 
-    # step2a:提取音高
-    yield get_info_str(i18n("step2:正在提取音高&正在提取特征"))
+    # Step 2: extract F0/features
+    yield get_info_str(i18n("Step 2: extracting F0 and features"))
     [
         get_info_str(_)
         for _ in extract_f0_feature(
@@ -751,8 +1255,8 @@ def train1key(
         )
     ]
 
-    # step3a:训练模型
-    yield get_info_str(i18n("step3a:正在训练模型"))
+    # Step 3: train model
+    yield get_info_str(i18n("Step 3a: training model"))
     click_train(
         exp_dir1,
         sr2,
@@ -770,12 +1274,12 @@ def train1key(
         version19,
     )
     yield get_info_str(
-        i18n("训练结束, 您可查看控制台训练日志或实验文件夹下的train.log")
+        i18n("Training complete. Check the console or experiment train.log for details.")
     )
 
-    # step3b:训练索引
+    # Step 3b: train index
     [get_info_str(_) for _ in train_index(exp_dir1, version19)]
-    yield get_info_str(i18n("全流程结束！"))
+    yield get_info_str(i18n("Pipeline finished!"))
 
 
 #                    ckpt_path2.change(change_info_,[ckpt_path2],[sr__,if_f0__])
@@ -810,59 +1314,81 @@ with gr.Blocks(title="RVC WebUI") as app:
     gr.Markdown("## RVC WebUI")
     gr.Markdown(
         value=i18n(
-            "本软件以MIT协议开源, 作者不对软件具备任何控制力, 使用软件者、传播软件导出的声音者自负全责. <br>如不认可该条款, 则不能使用或引用软件包内任何代码和文件. 详见根目录<b>LICENSE</b>."
+            "This project is released under the MIT License. The authors do not accept any responsibility for how it is used, and anyone running or distributing audio converted by this tool assumes all liability. See the LICENSE file in the root folder for details. If you do not accept these terms, you may not use or reference any code or assets from this repository."
         )
     )
     with gr.Tabs():
-        with gr.TabItem(i18n("模型推理")):
+        with gr.TabItem(i18n("Inference")):
+            inference_state = gr.State(dict(DEFAULT_INFERENCE_STATE))
+            status_summary = gr.Markdown(
+                value=build_status_summary(DEFAULT_INFERENCE_STATE)
+            )
+            model_status = gr.Markdown(value=i18n("Model not loaded yet."))
+            with gr.Accordion(i18n("Debug / Diagnostics"), open=False):
+                diagnostics_output = gr.JSON(
+                    label=i18n("Diagnostics"),
+                    value=collect_diagnostics(
+                        pitch_extractor=DEFAULT_INFERENCE_STATE["pitch_extractor"]
+                    ),
+                )
             with gr.Row():
-                sid0 = gr.Dropdown(label=i18n("推理音色"), choices=sorted(names))
-                with gr.Column():
-                    refresh_button = gr.Button(
-                        i18n("刷新音色列表和索引路径"), variant="primary"
-                    )
-                    clean_button = gr.Button(i18n("卸载音色省显存"), variant="primary")
-                spk_item = gr.Slider(
-                    minimum=0,
-                    maximum=2333,
-                    step=1,
-                    label=i18n("请选择说话人id"),
-                    value=0,
-                    visible=False,
-                    interactive=True,
+                sid0 = gr.Dropdown(
+                    label=i18n("Voice model"), choices=sorted(names), interactive=True
                 )
-                clean_button.click(
-                    fn=clean, inputs=[], outputs=[sid0], api_name="infer_clean"
+                model_path_override = gr.Textbox(
+                    label=i18n("Model path override (optional, absolute or relative)"),
+                    value="",
+                    placeholder=MAC_PLACEHOLDERS["model"],
                 )
-            with gr.TabItem(i18n("单次推理")):
+                load_model_button = gr.Button(i18n("Load Model"), variant="primary")
+                refresh_button = gr.Button(
+                    i18n("Refresh model/index lists"), variant="secondary"
+                )
+                clear_state_button = gr.Button(
+                    i18n("Clear stale state"), variant="secondary"
+                )
+            spk_item = gr.Slider(
+                minimum=0,
+                maximum=2333,
+                step=1,
+                label=i18n("Speaker ID"),
+                value=0,
+                visible=False,
+                interactive=True,
+            )
+            with gr.TabItem(i18n("Single Convert")):
                 with gr.Group():
                     with gr.Row():
                         with gr.Column():
                             vc_transform0 = gr.Number(
-                                label=i18n("变调(整数, 半音数量, 升八度12降八度-12)"),
+                                label=i18n("Pitch shift (semitones, +12/-12 one octave)"),
                                 value=0,
                             )
                             input_audio0 = gr.Textbox(
-                                label=i18n(
-                                    "输入待处理音频文件路径(默认是正确格式示例)"
-                                ),
-                                placeholder="C:\\Users\\Desktop\\audio_example.wav",
+                                label=i18n("Input audio path"),
+                                placeholder=MAC_PLACEHOLDERS["audio"],
+                                value="",
                             )
                             file_index1 = gr.Textbox(
                                 label=i18n(
-                                    "特征检索库文件路径,为空则使用下拉的选择结果"
+                                    "Feature index path (use dropdown if left empty)"
                                 ),
-                                placeholder="C:\\Users\\Desktop\\model_example.index",
+                                placeholder=MAC_PLACEHOLDERS["index"],
+                                value="",
                                 interactive=True,
                             )
                             file_index2 = gr.Dropdown(
-                                label=i18n("自动检测index路径,下拉式选择(dropdown)"),
+                                label=i18n("Discovered feature indices"),
                                 choices=sorted(index_paths),
                                 interactive=True,
+                                allow_custom_value=True,
+                            )
+                            browse_indices_button = gr.Button(
+                                i18n("Browse / refresh indices"), variant="secondary"
                             )
                             f0method0 = gr.Radio(
                                 label=i18n(
-                                    "选择音高提取算法,输入歌声可用pm提速,harvest低音好但巨慢无比,crepe效果好但吃GPU,rmvpe效果最好且微吃GPU"
+                                    "Pitch extraction method (pm is fast, harvest low-frequency friendly, crepe GPU heavy, rmvpe highest quality)"
                                 ),
                                 choices=(
                                     ["pm", "harvest", "crepe", "rmvpe"]
@@ -877,7 +1403,7 @@ with gr.Blocks(title="RVC WebUI") as app:
                             resample_sr0 = gr.Slider(
                                 minimum=0,
                                 maximum=48000,
-                                label=i18n("后处理重采样至最终采样率，0为不进行重采样"),
+                                label=i18n("Post-process resample rate (0 keeps native)"),
                                 value=0,
                                 step=1,
                                 interactive=True,
@@ -886,7 +1412,7 @@ with gr.Blocks(title="RVC WebUI") as app:
                                 minimum=0,
                                 maximum=1,
                                 label=i18n(
-                                    "输入源音量包络替换输出音量包络融合比例，越靠近1越使用输出包络"
+                                    "Blend between source RMS envelope and output envelope"
                                 ),
                                 value=0.25,
                                 interactive=True,
@@ -895,7 +1421,7 @@ with gr.Blocks(title="RVC WebUI") as app:
                                 minimum=0,
                                 maximum=0.5,
                                 label=i18n(
-                                    "保护清辅音和呼吸声，防止电音撕裂等artifact，拉满0.5不开启，调低加大保护力度但可能降低索引效果"
+                                    "Protect plosives/breath (0.5 disables, lower increases protection but weakens index effect)"
                                 ),
                                 value=0.33,
                                 step=0.01,
@@ -905,7 +1431,7 @@ with gr.Blocks(title="RVC WebUI") as app:
                                 minimum=0,
                                 maximum=7,
                                 label=i18n(
-                                    ">=3则使用对harvest音高识别的结果使用中值滤波，数值为滤波半径，使用可以削弱哑音"
+                                    "Median filter radius for harvest F0 (>=3 smooths voicing glitches)"
                                 ),
                                 value=3,
                                 step=1,
@@ -914,39 +1440,35 @@ with gr.Blocks(title="RVC WebUI") as app:
                             index_rate1 = gr.Slider(
                                 minimum=0,
                                 maximum=1,
-                                label=i18n("检索特征占比"),
+                                label=i18n("Index blend ratio"),
                                 value=0.75,
                                 interactive=True,
                             )
                             f0_file = gr.File(
-                                label=i18n(
-                                    "F0曲线文件, 可选, 一行一个音高, 代替默认F0及升降调"
-                                ),
+                                label=i18n("Optional custom F0 curve (CSV time,value)"),
                                 visible=False,
                             )
 
-                            refresh_button.click(
-                                fn=change_choices,
-                                inputs=[],
-                                outputs=[sid0, file_index2],
-                                api_name="infer_refresh",
-                            )
                             # file_big_npy1 = gr.Textbox(
-                            #     label=i18n("特征文件路径"),
+                            #     label=i18n("Feature file path"),
                             #     value="E:\\codes\py39\\vits_vc_gpu_train\\logs\\mi-test-1key\\total_fea.npy",
                             #     interactive=True,
                             # )
                 with gr.Group():
                     with gr.Column():
-                        but0 = gr.Button(i18n("转换"), variant="primary")
                         with gr.Row():
-                            vc_output1 = gr.Textbox(label=i18n("输出信息"))
+                            but0 = gr.Button(i18n("Convert"), variant="primary")
+                            test_paths_button = gr.Button(
+                                i18n("Test paths"), variant="secondary"
+                            )
+                        with gr.Row():
+                            vc_output1 = gr.Textbox(label=i18n("Status / logs"))
                             vc_output2 = gr.Audio(
-                                label=i18n("输出音频(右下角三个点,点了可以下载)")
+                                label=i18n("Converted audio (download via menu)")
                             )
 
                         but0.click(
-                            vc.vc_single,
+                            handle_single_inference,
                             [
                                 spk_item,
                                 input_audio0,
@@ -955,44 +1477,53 @@ with gr.Blocks(title="RVC WebUI") as app:
                                 f0method0,
                                 file_index1,
                                 file_index2,
-                                # file_big_npy1,
                                 index_rate1,
                                 filter_radius0,
                                 resample_sr0,
                                 rms_mix_rate0,
                                 protect0,
+                                inference_state,
                             ],
-                            [vc_output1, vc_output2],
+                            [
+                                vc_output1,
+                                vc_output2,
+                                status_summary,
+                                model_status,
+                                diagnostics_output,
+                                inference_state,
+                            ],
                             api_name="infer_convert",
                         )
-            with gr.TabItem(i18n("批量推理")):
+            with gr.TabItem(i18n("Batch Convert")):
                 gr.Markdown(
                     value=i18n(
-                        "批量转换, 输入待转换音频文件夹, 或上传多个音频文件, 在指定文件夹(默认opt)下输出转换的音频. "
+                        "Batch convert by pointing to a folder of audio files or uploading multiple files. Converted audio is written to the specified output directory (default: opt)."
                     )
                 )
                 with gr.Row():
                     with gr.Column():
                         vc_transform1 = gr.Number(
-                            label=i18n("变调(整数, 半音数量, 升八度12降八度-12)"),
+                            label=i18n("Pitch shift (semitones)"),
                             value=0,
                         )
                         opt_input = gr.Textbox(
-                            label=i18n("指定输出文件夹"), value="opt"
+                            label=i18n("Output directory"), value="opt"
                         )
                         file_index3 = gr.Textbox(
-                            label=i18n("特征检索库文件路径,为空则使用下拉的选择结果"),
+                            label=i18n("Feature index path (optional)"),
                             value="",
+                            placeholder=MAC_PLACEHOLDERS["index"],
                             interactive=True,
                         )
                         file_index4 = gr.Dropdown(
-                            label=i18n("自动检测index路径,下拉式选择(dropdown)"),
+                            label=i18n("Discovered feature indices"),
                             choices=sorted(index_paths),
                             interactive=True,
+                            allow_custom_value=True,
                         )
                         f0method1 = gr.Radio(
                             label=i18n(
-                                "选择音高提取算法,输入歌声可用pm提速,harvest低音好但巨慢无比,crepe效果好但吃GPU,rmvpe效果最好且微吃GPU"
+                                "Pitch extraction method (pm=fast, harvest=slow accurate, crepe=GPU heavy, rmvpe=best)"
                             ),
                             choices=(
                                 ["pm", "harvest", "crepe", "rmvpe"]
@@ -1003,20 +1534,14 @@ with gr.Blocks(title="RVC WebUI") as app:
                             interactive=True,
                         )
                         format1 = gr.Radio(
-                            label=i18n("导出文件格式"),
+                            label=i18n("Output audio format"),
                             choices=["wav", "flac", "mp3", "m4a"],
                             value="wav",
                             interactive=True,
                         )
 
-                        refresh_button.click(
-                            fn=lambda: change_choices()[1],
-                            inputs=[],
-                            outputs=file_index4,
-                            api_name="infer_refresh_batch",
-                        )
                         # file_big_npy2 = gr.Textbox(
-                        #     label=i18n("特征文件路径"),
+                        #     label=i18n("Feature file path"),
                         #     value="E:\\codes\\py39\\vits_vc_gpu_train\\logs\\mi-test-1key\\total_fea.npy",
                         #     interactive=True,
                         # )
@@ -1025,7 +1550,7 @@ with gr.Blocks(title="RVC WebUI") as app:
                         resample_sr1 = gr.Slider(
                             minimum=0,
                             maximum=48000,
-                            label=i18n("后处理重采样至最终采样率，0为不进行重采样"),
+                            label=i18n("Post-process resample rate (0 keeps native)"),
                             value=0,
                             step=1,
                             interactive=True,
@@ -1034,7 +1559,7 @@ with gr.Blocks(title="RVC WebUI") as app:
                             minimum=0,
                             maximum=1,
                             label=i18n(
-                                "输入源音量包络替换输出音量包络融合比例，越靠近1越使用输出包络"
+                                "Blend between source RMS envelope and output envelope"
                             ),
                             value=1,
                             interactive=True,
@@ -1043,7 +1568,7 @@ with gr.Blocks(title="RVC WebUI") as app:
                             minimum=0,
                             maximum=0.5,
                             label=i18n(
-                                "保护清辅音和呼吸声，防止电音撕裂等artifact，拉满0.5不开启，调低加大保护力度但可能降低索引效果"
+                                "Protect plosives/breath (0.5 disables, lower increases protection)"
                             ),
                             value=0.33,
                             step=0.01,
@@ -1053,7 +1578,7 @@ with gr.Blocks(title="RVC WebUI") as app:
                             minimum=0,
                             maximum=7,
                             label=i18n(
-                                ">=3则使用对harvest音高识别的结果使用中值滤波，数值为滤波半径，使用可以削弱哑音"
+                                "Median filter radius for harvest F0"
                             ),
                             value=3,
                             step=1,
@@ -1062,25 +1587,25 @@ with gr.Blocks(title="RVC WebUI") as app:
                         index_rate2 = gr.Slider(
                             minimum=0,
                             maximum=1,
-                            label=i18n("检索特征占比"),
+                            label=i18n("Index blend ratio"),
                             value=1,
                             interactive=True,
                         )
                 with gr.Row():
                     dir_input = gr.Textbox(
                         label=i18n(
-                            "输入待处理音频文件夹路径(去文件管理器地址栏拷就行了)"
+                            "Input folder containing audio to convert"
                         ),
-                        placeholder="C:\\Users\\Desktop\\input_vocal_dir",
+                        placeholder=MAC_PLACEHOLDERS["dir"],
                     )
                     inputs = gr.File(
                         file_count="multiple",
-                        label=i18n("也可批量输入音频文件, 二选一, 优先读文件夹"),
+                        label=i18n("Or upload multiple files (folder input takes priority)"),
                     )
 
                 with gr.Row():
-                    but1 = gr.Button(i18n("转换"), variant="primary")
-                    vc_output3 = gr.Textbox(label=i18n("输出信息"))
+                    but1 = gr.Button(i18n("Convert batch"), variant="primary")
+                    vc_output3 = gr.Textbox(label=i18n("Status / logs"))
 
                     but1.click(
                         vc.vc_multi,
@@ -1104,56 +1629,128 @@ with gr.Blocks(title="RVC WebUI") as app:
                         [vc_output3],
                         api_name="infer_convert_batch",
                     )
-                sid0.change(
-                    fn=vc.get_vc,
-                    inputs=[sid0, protect0, protect1],
-                    outputs=[spk_item, protect0, protect1, file_index2, file_index4],
-                    api_name="infer_change_voice",
+                load_model_button.click(
+                    fn=handle_model_load_ui,
+                    inputs=[sid0, model_path_override, inference_state],
+                    outputs=[
+                        status_summary,
+                        model_status,
+                        diagnostics_output,
+                        inference_state,
+                        spk_item,
+                        protect0,
+                        protect1,
+                        file_index2,
+                        file_index4,
+                    ],
+                    api_name="infer_load_model",
                 )
-        with gr.TabItem(i18n("伴奏人声分离&去混响&去回声")):
+                clear_state_button.click(
+                    fn=handle_clear_state_primary,
+                    inputs=[inference_state, f0method0],
+                    outputs=[
+                        sid0,
+                        model_path_override,
+                        input_audio0,
+                        file_index1,
+                        file_index2,
+                        vc_output1,
+                        vc_output2,
+                        status_summary,
+                        model_status,
+                        diagnostics_output,
+                        inference_state,
+                        spk_item,
+                    ],
+                    api_name="infer_clear_state",
+                )
+                clear_state_button.click(
+                    fn=clear_batch_indices,
+                    inputs=[],
+                    outputs=[file_index3, file_index4],
+                )
+                refresh_button.click(
+                    fn=refresh_all_lists,
+                    inputs=[],
+                    outputs=[sid0, file_index2, file_index4],
+                    api_name="infer_refresh",
+                )
+                browse_indices_button.click(
+                    fn=refresh_index_dropdowns,
+                    inputs=[],
+                    outputs=[file_index2, file_index4],
+                    api_name="infer_refresh_indices",
+                )
+                input_audio0.change(
+                    fn=process_audio_input,
+                    inputs=[input_audio0, inference_state],
+                    outputs=[status_summary, diagnostics_output, inference_state],
+                )
+                file_index1.change(
+                    fn=process_index_input,
+                    inputs=[file_index1, file_index2, inference_state],
+                    outputs=[status_summary, diagnostics_output, inference_state],
+                )
+                file_index2.change(
+                    fn=process_index_input,
+                    inputs=[file_index1, file_index2, inference_state],
+                    outputs=[status_summary, diagnostics_output, inference_state],
+                )
+                f0method0.change(
+                    fn=process_pitch_change,
+                    inputs=[f0method0, inference_state],
+                    outputs=[status_summary, diagnostics_output, inference_state],
+                )
+                test_paths_button.click(
+                    fn=handle_test_paths,
+                    inputs=[input_audio0, file_index1, file_index2, inference_state],
+                    outputs=[status_summary, model_status, diagnostics_output, inference_state],
+                    api_name="infer_test_paths",
+                )
+        with gr.TabItem(i18n("Vocal / Accompaniment Separation")):
             with gr.Group():
                 gr.Markdown(
                     value=i18n(
-                        "人声伴奏分离批量处理， 使用UVR5模型。 <br>合格的文件夹路径格式举例： E:\\codes\\py39\\vits_vc_gpu\\白鹭霜华测试样例(去文件管理器地址栏拷就行了)。 <br>模型分为三类： <br>1、保留人声：不带和声的音频选这个，对主人声保留比HP5更好。内置HP2和HP3两个模型，HP3可能轻微漏伴奏但对主人声保留比HP2稍微好一丁点； <br>2、仅保留主人声：带和声的音频选这个，对主人声可能有削弱。内置HP5一个模型； <br> 3、去混响、去延迟模型（by FoxJoy）：<br>  (1)MDX-Net(onnx_dereverb):对于双通道混响是最好的选择，不能去除单通道混响；<br>&emsp;(234)DeEcho:去除延迟效果。Aggressive比Normal去除得更彻底，DeReverb额外去除混响，可去除单声道混响，但是对高频重的板式混响去不干净。<br>去混响/去延迟，附：<br>1、DeEcho-DeReverb模型的耗时是另外2个DeEcho模型的接近2倍；<br>2、MDX-Net-Dereverb模型挺慢的；<br>3、个人推荐的最干净的配置是先MDX-Net再DeEcho-Aggressive。"
+                        "Batch vocal/accompaniment separation powered by UVR5. Choose a folder containing your songs (e.g. /Users/me/Music/songs). Model categories: (1) vocal-preserving models (HP2/HP3) keep leads while dropping backing; (2) lead-vocal-only model HP5 for tracks with harmonies; (3) dereverb/delay models (MDX-Net dereverb, DeEcho Normal/Aggressive/DeReverb). MDX-Net handles stereo reverbs best, DeEcho handles echo/delay and single-channel reverbs. For the cleanest result, run MDX-Net first then DeEcho-Aggressive."
                     )
                 )
                 with gr.Row():
                     with gr.Column():
                         dir_wav_input = gr.Textbox(
-                            label=i18n("输入待处理音频文件夹路径"),
-                            placeholder="C:\\Users\\Desktop\\todo-songs",
+                            label=i18n("Input folder for separation"),
+                            placeholder=MAC_PLACEHOLDERS["dir"],
                         )
                         wav_inputs = gr.File(
                             file_count="multiple",
-                            label=i18n("也可批量输入音频文件, 二选一, 优先读文件夹"),
+                            label=i18n("Or upload multiple files (folder input preferred)"),
                         )
                     with gr.Column():
                         model_choose = gr.Dropdown(
-                            label=i18n("模型"), choices=uvr5_names
+                            label=i18n("UVR5 model"), choices=uvr5_names
                         )
                         agg = gr.Slider(
                             minimum=0,
                             maximum=20,
                             step=1,
-                            label="人声提取激进程度",
+                            label="Aggressiveness",
                             value=10,
                             interactive=True,
-                            visible=False,  # 先不开放调整
+                            visible=False,  # Hidden until advanced tuning is supported
                         )
                         opt_vocal_root = gr.Textbox(
-                            label=i18n("指定输出主人声文件夹"), value="opt"
+                            label=i18n("Output folder for vocals"), value="opt"
                         )
                         opt_ins_root = gr.Textbox(
-                            label=i18n("指定输出非主人声文件夹"), value="opt"
+                            label=i18n("Output folder for instrumentals"), value="opt"
                         )
                         format0 = gr.Radio(
-                            label=i18n("导出文件格式"),
+                            label=i18n("Export format"),
                             choices=["wav", "flac", "mp3", "m4a"],
                             value="flac",
                             interactive=True,
                         )
-                    but2 = gr.Button(i18n("转换"), variant="primary")
-                    vc_output4 = gr.Textbox(label=i18n("输出信息"))
+                    but2 = gr.Button(i18n("Start separation"), variant="primary")
+                    vc_output4 = gr.Textbox(label=i18n("Status / logs"))
                     but2.click(
                         uvr,
                         [
@@ -1168,28 +1765,28 @@ with gr.Blocks(title="RVC WebUI") as app:
                         [vc_output4],
                         api_name="uvr_convert",
                     )
-        with gr.TabItem(i18n("训练")):
+        with gr.TabItem(i18n("Training")):
             gr.Markdown(
                 value=i18n(
-                    "step1: 填写实验配置. 实验数据放在logs下, 每个实验一个文件夹, 需手工输入实验名路径, 内含实验配置, 日志, 训练得到的模型文件. "
+                    "Step 1: Configure your experiment. Training data lives under logs/<experiment>, one folder per experiment containing configs, logs, and resulting models."
                 )
             )
             with gr.Row():
-                exp_dir1 = gr.Textbox(label=i18n("输入实验名"), value="mi-test")
+                exp_dir1 = gr.Textbox(label=i18n("Experiment name"), value="mi-test")
                 sr2 = gr.Radio(
-                    label=i18n("目标采样率"),
+                    label=i18n("Target sample rate"),
                     choices=["40k", "48k"],
                     value="40k",
                     interactive=True,
                 )
                 if_f0_3 = gr.Radio(
-                    label=i18n("模型是否带音高指导(唱歌一定要, 语音可以不要)"),
+                    label=i18n("Enable pitch guidance"),
                     choices=[True, False],
                     value=True,
                     interactive=True,
                 )
                 version19 = gr.Radio(
-                    label=i18n("版本"),
+                    label=i18n("Model version"),
                     choices=["v1", "v2"],
                     value="v2",
                     interactive=True,
@@ -1199,31 +1796,31 @@ with gr.Blocks(title="RVC WebUI") as app:
                     minimum=0,
                     maximum=config.n_cpu,
                     step=1,
-                    label=i18n("提取音高和处理数据使用的CPU进程数"),
+                    label=i18n("CPU processes for preprocessing / F0 extraction"),
                     value=int(np.ceil(config.n_cpu / 1.5)),
                     interactive=True,
                 )
-            with gr.Group():  # 暂时单人的, 后面支持最多4人的#数据处理
+            with gr.Group():
                 gr.Markdown(
                     value=i18n(
-                        "step2a: 自动遍历训练文件夹下所有可解码成音频的文件并进行切片归一化, 在实验目录下生成2个wav文件夹; 暂时只支持单人训练. "
+                        "Step 2a: Automatically slice and normalize all audio files inside the training folder."
                     )
                 )
                 with gr.Row():
                     trainset_dir4 = gr.Textbox(
-                        label=i18n("输入训练文件夹路径"),
-                        value=i18n("E:\\语音音频+标注\\米津玄师\\src"),
+                        label=i18n("Training data folder"),
+                        value="/Users/yourname/datasets/example_training_data",
                     )
                     spk_id5 = gr.Slider(
                         minimum=0,
                         maximum=4,
                         step=1,
-                        label=i18n("请指定说话人id"),
+                        label=i18n("Target speaker ID"),
                         value=0,
                         interactive=True,
                     )
-                    but1 = gr.Button(i18n("处理数据"), variant="primary")
-                    info1 = gr.Textbox(label=i18n("输出信息"), value="")
+                    but1 = gr.Button(i18n("Process data"), variant="primary")
+                    info1 = gr.Textbox(label=i18n("Status / logs"), value="")
                     but1.click(
                         preprocess_dataset,
                         [trainset_dir4, exp_dir1, sr2, np7],
@@ -1233,26 +1830,26 @@ with gr.Blocks(title="RVC WebUI") as app:
             with gr.Group():
                 gr.Markdown(
                     value=i18n(
-                        "step2b: 使用CPU提取音高(如果模型带音高), 使用GPU提取特征(选择卡号)"
+                        "Step 2b: Extract F0 with CPU (if enabled) and acoustic features with GPU."
                     )
                 )
                 with gr.Row():
                     with gr.Column():
                         gpus6 = gr.Textbox(
                             label=i18n(
-                                "以-分隔输入使用的卡号, 例如   0-1-2   使用卡0和卡1和卡2"
+                                "GPU IDs for feature extraction (e.g. 0-1-2)"
                             ),
                             value=gpus,
                             interactive=True,
                             visible=F0GPUVisible,
                         )
                         gpu_info9 = gr.Textbox(
-                            label=i18n("显卡信息"), value=gpu_info, visible=F0GPUVisible
+                            label=i18n("GPU info"), value=gpu_info, visible=F0GPUVisible
                         )
                     with gr.Column():
                         f0method8 = gr.Radio(
                             label=i18n(
-                                "选择音高提取算法:输入歌声可用pm提速,高质量语音但CPU差可用dio提速,harvest质量更好但慢,rmvpe效果最好且微吃CPU/GPU"
+                                "F0 extraction method (rmvpe_gpu recommended for highest quality)"
                             ),
                             choices=["pm", "harvest", "dio", "rmvpe", "rmvpe_gpu"],
                             value="rmvpe_gpu",
@@ -1260,14 +1857,14 @@ with gr.Blocks(title="RVC WebUI") as app:
                         )
                         gpus_rmvpe = gr.Textbox(
                             label=i18n(
-                                "rmvpe卡号配置：以-分隔输入使用的不同进程卡号,例如0-0-1使用在卡0上跑2个进程并在卡1上跑1个进程"
+                                "RMVPE GPU config (e.g. 0-0-1 runs two workers on GPU0 and one on GPU1)"
                             ),
                             value="%s-%s" % (gpus, gpus),
                             interactive=True,
                             visible=F0GPUVisible,
                         )
-                    but2 = gr.Button(i18n("特征提取"), variant="primary")
-                    info2 = gr.Textbox(label=i18n("输出信息"), value="", max_lines=8)
+                    but2 = gr.Button(i18n("Extract features"), variant="primary")
+                    info2 = gr.Textbox(label=i18n("Status / logs"), value="", max_lines=8)
                     f0method8.change(
                         fn=change_f0_method,
                         inputs=[f0method8],
@@ -1288,13 +1885,13 @@ with gr.Blocks(title="RVC WebUI") as app:
                         api_name="train_extract_f0_feature",
                     )
             with gr.Group():
-                gr.Markdown(value=i18n("step3: 填写训练设置, 开始训练模型和索引"))
+                gr.Markdown(value=i18n("Step 3: Configure training settings"))
                 with gr.Row():
                     save_epoch10 = gr.Slider(
                         minimum=1,
                         maximum=50,
                         step=1,
-                        label=i18n("保存频率save_every_epoch"),
+                        label=i18n("Checkpoint save frequency"),
                         value=5,
                         interactive=True,
                     )
@@ -1302,7 +1899,7 @@ with gr.Blocks(title="RVC WebUI") as app:
                         minimum=2,
                         maximum=1000,
                         step=1,
-                        label=i18n("总训练轮数total_epoch"),
+                        label=i18n("Total epochs"),
                         value=20,
                         interactive=True,
                     )
@@ -1310,40 +1907,40 @@ with gr.Blocks(title="RVC WebUI") as app:
                         minimum=1,
                         maximum=40,
                         step=1,
-                        label=i18n("每张显卡的batch_size"),
+                        label=i18n("Batch size per GPU"),
                         value=default_batch_size,
                         interactive=True,
                     )
                     if_save_latest13 = gr.Radio(
-                        label=i18n("是否仅保存最新的ckpt文件以节省硬盘空间"),
-                        choices=[i18n("是"), i18n("否")],
-                        value=i18n("否"),
+                        label=i18n("Only keep latest checkpoint"),
+                        choices=[i18n("Yes"), i18n("No")],
+                        value=i18n("No"),
                         interactive=True,
                     )
                     if_cache_gpu17 = gr.Radio(
                         label=i18n(
-                            "是否缓存所有训练集至显存. 10min以下小数据可缓存以加速训练, 大数据缓存会炸显存也加不了多少速"
+                            "Cache training set into GPU memory (only for very small datasets)"
                         ),
-                        choices=[i18n("是"), i18n("否")],
-                        value=i18n("否"),
+                        choices=[i18n("Yes"), i18n("No")],
+                        value=i18n("No"),
                         interactive=True,
                     )
                     if_save_every_weights18 = gr.Radio(
                         label=i18n(
-                            "是否在每次保存时间点将最终小模型保存至weights文件夹"
+                            "Export compact weights to assets/weights every save interval"
                         ),
-                        choices=[i18n("是"), i18n("否")],
-                        value=i18n("否"),
+                        choices=[i18n("Yes"), i18n("No")],
+                        value=i18n("No"),
                         interactive=True,
                     )
                 with gr.Row():
                     pretrained_G14 = gr.Textbox(
-                        label=i18n("加载预训练底模G路径"),
+                        label=i18n("Pretrained generator path"),
                         value="assets/pretrained_v2/f0G40k.pth",
                         interactive=True,
                     )
                     pretrained_D15 = gr.Textbox(
-                        label=i18n("加载预训练底模D路径"),
+                        label=i18n("Pretrained discriminator path"),
                         value="assets/pretrained_v2/f0D40k.pth",
                         interactive=True,
                     )
@@ -1364,15 +1961,15 @@ with gr.Blocks(title="RVC WebUI") as app:
                     )
                     gpus16 = gr.Textbox(
                         label=i18n(
-                            "以-分隔输入使用的卡号, 例如   0-1-2   使用卡0和卡1和卡2"
+                            "GPU IDs for training (e.g. 0-1-2)"
                         ),
                         value=gpus,
                         interactive=True,
                     )
-                    but3 = gr.Button(i18n("训练模型"), variant="primary")
-                    but4 = gr.Button(i18n("训练特征索引"), variant="primary")
-                    but5 = gr.Button(i18n("一键训练"), variant="primary")
-                    info3 = gr.Textbox(label=i18n("输出信息"), value="", max_lines=10)
+                    but3 = gr.Button(i18n("Train model"), variant="primary")
+                    but4 = gr.Button(i18n("Train feature index"), variant="primary")
+                    but5 = gr.Button(i18n("One-click training"), variant="primary")
+                    info3 = gr.Textbox(label=i18n("Status / logs"), value="", max_lines=10)
                     but3.click(
                         click_train,
                         [
@@ -1421,57 +2018,57 @@ with gr.Blocks(title="RVC WebUI") as app:
                         api_name="train_start_all",
                     )
 
-        with gr.TabItem(i18n("ckpt处理")):
+        with gr.TabItem(i18n("Checkpoint Tools")):
             with gr.Group():
-                gr.Markdown(value=i18n("模型融合, 可用于测试音色融合"))
+                gr.Markdown(value=i18n("Model blending for testing vocal tone mixes"))
                 with gr.Row():
                     ckpt_a = gr.Textbox(
-                        label=i18n("A模型路径"), value="", interactive=True
+                        label=i18n("Model A path"), value="", interactive=True
                     )
                     ckpt_b = gr.Textbox(
-                        label=i18n("B模型路径"), value="", interactive=True
+                        label=i18n("Model B path"), value="", interactive=True
                     )
                     alpha_a = gr.Slider(
                         minimum=0,
                         maximum=1,
-                        label=i18n("A模型权重"),
+                        label=i18n("Model A blend weight"),
                         value=0.5,
                         interactive=True,
                     )
                 with gr.Row():
                     sr_ = gr.Radio(
-                        label=i18n("目标采样率"),
+                        label=i18n("Target sample rate"),
                         choices=["40k", "48k"],
                         value="40k",
                         interactive=True,
                     )
                     if_f0_ = gr.Radio(
-                        label=i18n("模型是否带音高指导"),
-                        choices=[i18n("是"), i18n("否")],
-                        value=i18n("是"),
+                        label=i18n("Pitch guidance"),
+                        choices=[i18n("Yes"), i18n("No")],
+                        value=i18n("Yes"),
                         interactive=True,
                     )
                     info__ = gr.Textbox(
-                        label=i18n("要置入的模型信息"),
+                        label=i18n("Metadata to embed"),
                         value="",
                         max_lines=8,
                         interactive=True,
                     )
                     name_to_save0 = gr.Textbox(
-                        label=i18n("保存的模型名不带后缀"),
+                        label=i18n("Save name (without extension)"),
                         value="",
                         max_lines=1,
                         interactive=True,
                     )
                     version_2 = gr.Radio(
-                        label=i18n("模型版本型号"),
+                        label=i18n("Model version"),
                         choices=["v1", "v2"],
                         value="v1",
                         interactive=True,
                     )
                 with gr.Row():
-                    but6 = gr.Button(i18n("融合"), variant="primary")
-                    info4 = gr.Textbox(label=i18n("输出信息"), value="", max_lines=8)
+                    but6 = gr.Button(i18n("Merge"), variant="primary")
+                    info4 = gr.Textbox(label=i18n("Status / logs"), value="", max_lines=8)
                 but6.click(
                     merge,
                     [
@@ -1489,27 +2086,27 @@ with gr.Blocks(title="RVC WebUI") as app:
                 )  # def merge(path1,path2,alpha1,sr,f0,info):
             with gr.Group():
                 gr.Markdown(
-                    value=i18n("修改模型信息(仅支持weights文件夹下提取的小模型文件)")
+                    value=i18n("Edit metadata (weights folder checkpoints only)")
                 )
                 with gr.Row():
                     ckpt_path0 = gr.Textbox(
-                        label=i18n("模型路径"), value="", interactive=True
+                        label=i18n("Model path"), value="", interactive=True
                     )
                     info_ = gr.Textbox(
-                        label=i18n("要改的模型信息"),
+                        label=i18n("New metadata JSON"),
                         value="",
                         max_lines=8,
                         interactive=True,
                     )
                     name_to_save1 = gr.Textbox(
-                        label=i18n("保存的文件名, 默认空为和源文件同名"),
+                        label=i18n("Save name (blank to overwrite)"),
                         value="",
                         max_lines=8,
                         interactive=True,
                     )
                 with gr.Row():
-                    but7 = gr.Button(i18n("修改"), variant="primary")
-                    info5 = gr.Textbox(label=i18n("输出信息"), value="", max_lines=8)
+                    but7 = gr.Button(i18n("Update info"), variant="primary")
+                    info5 = gr.Textbox(label=i18n("Status / logs"), value="", max_lines=8)
                 but7.click(
                     change_info,
                     [ckpt_path0, info_, name_to_save1],
@@ -1518,56 +2115,56 @@ with gr.Blocks(title="RVC WebUI") as app:
                 )
             with gr.Group():
                 gr.Markdown(
-                    value=i18n("查看模型信息(仅支持weights文件夹下提取的小模型文件)")
+                    value=i18n("Inspect model metadata (weights folder checkpoints only)")
                 )
                 with gr.Row():
                     ckpt_path1 = gr.Textbox(
-                        label=i18n("模型路径"), value="", interactive=True
+                        label=i18n("Model path"), value="", interactive=True
                     )
-                    but8 = gr.Button(i18n("查看"), variant="primary")
-                    info6 = gr.Textbox(label=i18n("输出信息"), value="", max_lines=8)
+                    but8 = gr.Button(i18n("Inspect"), variant="primary")
+                    info6 = gr.Textbox(label=i18n("Status / logs"), value="", max_lines=8)
                 but8.click(show_info, [ckpt_path1], info6, api_name="ckpt_show")
             with gr.Group():
                 gr.Markdown(
                     value=i18n(
-                        "模型提取(输入logs文件夹下大文件模型路径),适用于训一半不想训了模型没有自动提取保存小文件模型,或者想测试中间模型的情况"
+                        "Extract a compact checkpoint from logs/<experiment> when training stops early or you want to inspect an intermediate generator."
                     )
                 )
                 with gr.Row():
                     ckpt_path2 = gr.Textbox(
-                        label=i18n("模型路径"),
-                        value="E:\\codes\\py39\\logs\\mi-test_f0_48k\\G_23333.pth",
+                        label=i18n("Full checkpoint path"),
+                        value="/Users/yourname/logs/experiment_f0_48k/G_23333.pth",
                         interactive=True,
                     )
                     save_name = gr.Textbox(
-                        label=i18n("保存名"), value="", interactive=True
+                        label=i18n("Save name"), value="", interactive=True
                     )
                     sr__ = gr.Radio(
-                        label=i18n("目标采样率"),
+                        label=i18n("Target sample rate"),
                         choices=["32k", "40k", "48k"],
                         value="40k",
                         interactive=True,
                     )
                     if_f0__ = gr.Radio(
-                        label=i18n("模型是否带音高指导,1是0否"),
+                        label=i18n("Pitch guidance (1 yes, 0 no)"),
                         choices=["1", "0"],
                         value="1",
                         interactive=True,
                     )
                     version_1 = gr.Radio(
-                        label=i18n("模型版本型号"),
+                        label=i18n("Model version"),
                         choices=["v1", "v2"],
                         value="v2",
                         interactive=True,
                     )
                     info___ = gr.Textbox(
-                        label=i18n("要置入的模型信息"),
+                        label=i18n("Metadata to embed"),
                         value="",
                         max_lines=8,
                         interactive=True,
                     )
-                    but9 = gr.Button(i18n("提取"), variant="primary")
-                    info7 = gr.Textbox(label=i18n("输出信息"), value="", max_lines=8)
+                    but9 = gr.Button(i18n("Extract"), variant="primary")
+                    info7 = gr.Textbox(label=i18n("Status / logs"), value="", max_lines=8)
                     ckpt_path2.change(
                         change_info_, [ckpt_path2], [sr__, if_f0__, version_1]
                     )
@@ -1578,27 +2175,27 @@ with gr.Blocks(title="RVC WebUI") as app:
                     api_name="ckpt_extract",
                 )
 
-        with gr.TabItem(i18n("Onnx导出")):
+        with gr.TabItem(i18n("ONNX Export")):
             with gr.Row():
                 ckpt_dir = gr.Textbox(
-                    label=i18n("RVC模型路径"), value="", interactive=True
+                    label=i18n("RVC checkpoint path"), value="", interactive=True
                 )
             with gr.Row():
                 onnx_dir = gr.Textbox(
-                    label=i18n("Onnx输出路径"), value="", interactive=True
+                    label=i18n("ONNX export path"), value="", interactive=True
                 )
             with gr.Row():
                 infoOnnx = gr.Label(label="info")
             with gr.Row():
-                butOnnx = gr.Button(i18n("导出Onnx模型"), variant="primary")
+                butOnnx = gr.Button(i18n("Export ONNX model"), variant="primary")
             butOnnx.click(
                 export_onnx, [ckpt_dir, onnx_dir], infoOnnx, api_name="export_onnx"
             )
 
-        tab_faq = i18n("常见问题解答")
+        tab_faq = i18n("FAQ")
         with gr.TabItem(tab_faq):
             try:
-                if tab_faq == "常见问题解答":
+                if tab_faq == "FAQ":
                     with open("docs/cn/faq.md", "r", encoding="utf8") as f:
                         info = f.read()
                 else:
@@ -1609,9 +2206,9 @@ with gr.Blocks(title="RVC WebUI") as app:
                 gr.Markdown(traceback.format_exc())
 
     if config.iscolab:
-        app.queue(concurrency_count=511, max_size=1022).launch(share=True)
+        app.queue(max_size=1022).launch(share=True)
     else:
-        app.queue(concurrency_count=511, max_size=1022).launch(
+        app.queue(max_size=1022).launch(
             server_name="0.0.0.0",
             inbrowser=not config.noautoopen,
             server_port=config.listen_port,

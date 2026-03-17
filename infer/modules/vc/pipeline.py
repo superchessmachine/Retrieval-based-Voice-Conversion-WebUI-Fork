@@ -40,11 +40,10 @@ def cache_harvest_f0(input_audio_path, fs, f0max, f0min, frame_period):
     return f0
 
 
-def change_rms(data1, sr1, data2, sr2, rate):  # 1是输入音频，2是输出音频,rate是2的占比
-    # print(data1.max(),data2.max())
+def change_rms(data1, sr1, data2, sr2, rate):  # data1=input audio, data2=output audio
     rms1 = librosa.feature.rms(
         y=data1, frame_length=sr1 // 2 * 2, hop_length=sr1 // 2
-    )  # 每半秒一个点
+    )  # one value every half second
     rms2 = librosa.feature.rms(y=data2, frame_length=sr2 // 2 * 2, hop_length=sr2 // 2)
     rms1 = torch.from_numpy(rms1)
     rms1 = F.interpolate(
@@ -71,14 +70,14 @@ class Pipeline(object):
             config.x_max,
             config.is_half,
         )
-        self.sr = 16000  # hubert输入采样率
-        self.window = 160  # 每帧点数
-        self.t_pad = self.sr * self.x_pad  # 每条前后pad时间
+        self.sr = 16000  # hubert sample rate
+        self.window = 160  # samples per frame
+        self.t_pad = self.sr * self.x_pad  # padding duration for each slice
         self.t_pad_tgt = tgt_sr * self.x_pad
         self.t_pad2 = self.t_pad * 2
-        self.t_query = self.sr * self.x_query  # 查询切点前后查询时间
-        self.t_center = self.sr * self.x_center  # 查询切点位置
-        self.t_max = self.sr * self.x_max  # 免查询时长阈值
+        self.t_query = self.sr * self.x_query  # search window length
+        self.t_center = self.sr * self.x_center  # center offset
+        self.t_max = self.sr * self.x_max  # max duration without search
         self.device = config.device
 
     def get_f0(
@@ -146,10 +145,18 @@ class Pipeline(object):
                 logger.info(
                     "Loading rmvpe model,%s" % "%s/rmvpe.pt" % os.environ["rmvpe_root"]
                 )
+                rmvpe_device = self.device
+                if "mps" in str(self.device).lower():
+                    logger.warning(
+                        "RMVPE is not fully supported on MPS. Falling back to CPU. "
+                        "Set PYTORCH_ENABLE_MPS_FALLBACK=1 for consistent behavior."
+                    )
+                    os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
+                    rmvpe_device = "cpu"
                 self.model_rmvpe = RMVPE(
                     "%s/rmvpe.pt" % os.environ["rmvpe_root"],
                     is_half=self.is_half,
-                    device=self.device,
+                    device=rmvpe_device,
                 )
             f0 = self.model_rmvpe.infer_from_audio(x, thred=0.03)
 
@@ -159,8 +166,7 @@ class Pipeline(object):
                 logger.info("Cleaning ortruntime memory")
 
         f0 *= pow(2, f0_up_key / 12)
-        # with open("test.txt","w")as f:f.write("\n".join([str(i)for i in f0.tolist()]))
-        tf0 = self.sr // self.window  # 每秒f0点数
+        tf0 = self.sr // self.window  # f0 samples per second
         if inp_f0 is not None:
             delta_t = np.round(
                 (inp_f0[:, 0].max() - inp_f0[:, 0].min()) * tf0 + 1

@@ -1,3 +1,4 @@
+import os
 import traceback
 import logging
 
@@ -30,112 +31,175 @@ class VC:
         self.if_f0 = None
         self.version = None
         self.hubert_model = None
-
+        self.loaded_model_path = None
+        self.loaded_model_name = None
+        self.model_loaded = False
+        self.last_exception = None
         self.config = config
+        self.clear_loaded_model()
+
+    def clear_loaded_model(self, clear_hubert=False):
+        """Reset loaded model/pipeline state so downstream calls know nothing is ready."""
+        if getattr(self, "net_g", None) is not None:
+            try:
+                del self.net_g
+            except Exception:
+                pass
+        if getattr(self, "cpt", None) is not None:
+            try:
+                del self.cpt
+            except Exception:
+                pass
+        self.net_g = None
+        self.cpt = None
+        self.pipeline = None
+        self.n_spk = None
+        self.tgt_sr = None
+        self.if_f0 = None
+        self.version = None
+        self.model_loaded = False
+        self.loaded_model_path = None
+        self.loaded_model_name = None
+        self.last_exception = None
+        if clear_hubert and getattr(self, "hubert_model", None) is not None:
+            try:
+                del self.hubert_model
+            except Exception:
+                pass
+            self.hubert_model = None
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    def _record_exception(self, exc):
+        self.last_exception = traceback.format_exc()
+        logger.error(exc if isinstance(exc, str) else self.last_exception)
+
+    def load_model_by_path(self, model_path):
+        """Load checkpoint from an explicit file path."""
+        logger.info("Attempting to load model from %s", model_path)
+        if not model_path:
+            raise FileNotFoundError("No model path provided")
+        if not os.path.isfile(model_path):
+            raise FileNotFoundError(f"Model file not found: {model_path}")
+        self.clear_loaded_model()
+        try:
+            self.cpt = torch.load(model_path, map_location="cpu")
+            self.tgt_sr = self.cpt["config"][-1]
+            self.cpt["config"][-3] = self.cpt["weight"]["emb_g.weight"].shape[0]
+            self.if_f0 = self.cpt.get("f0", 1)
+            self.version = self.cpt.get("version", "v1")
+            synthesizer_class = {
+                ("v1", 1): SynthesizerTrnMs256NSFsid,
+                ("v1", 0): SynthesizerTrnMs256NSFsid_nono,
+                ("v2", 1): SynthesizerTrnMs768NSFsid,
+                ("v2", 0): SynthesizerTrnMs768NSFsid_nono,
+            }
+            selected_class = synthesizer_class.get(
+                (self.version, self.if_f0), SynthesizerTrnMs256NSFsid
+            )
+            self.net_g = selected_class(*self.cpt["config"], is_half=self.config.is_half)
+            del self.net_g.enc_q
+            self.net_g.load_state_dict(self.cpt["weight"], strict=False)
+            self.net_g.eval().to(self.config.device)
+            if self.config.is_half:
+                self.net_g = self.net_g.half()
+            else:
+                self.net_g = self.net_g.float()
+            self.pipeline = Pipeline(self.tgt_sr, self.config)
+            self.n_spk = self.cpt["config"][-3]
+            self.model_loaded = True
+            self.loaded_model_path = model_path
+            self.loaded_model_name = os.path.basename(model_path)
+            self.last_exception = None
+            logger.info("Model loaded successfully: %s", self.loaded_model_name)
+            return {
+                "n_spk": self.n_spk,
+                "if_f0": self.if_f0,
+                "version": self.version,
+            }
+        except Exception as exc:  # pylint: disable=broad-except
+            self._record_exception(exc)
+            self.clear_loaded_model()
+            raise
+
+    def get_runtime_state(self):
+        """Return a snapshot of current runtime state for diagnostics."""
+        rmvpe_ready = (
+            hasattr(self.pipeline, "model_rmvpe")
+            and getattr(self.pipeline, "model_rmvpe")
+            is not None
+            if self.pipeline is not None
+            else False
+        )
+        return {
+            "model_loaded": self.model_loaded,
+            "model_path": self.loaded_model_path,
+            "model_name": self.loaded_model_name,
+            "pipeline_ready": self.pipeline is not None,
+            "hubert_loaded": self.hubert_model is not None,
+            "rmvpe_loaded": rmvpe_ready,
+            "last_exception": self.last_exception,
+            "tgt_sr": self.tgt_sr,
+        }
+
+    def is_ready(self):
+        return self.model_loaded and self.pipeline is not None and self.net_g is not None
 
     def get_vc(self, sid, *to_return_protect):
         logger.info("Get sid: " + sid)
 
-        to_return_protect0 = {
-            "visible": self.if_f0 != 0,
-            "value": (
-                to_return_protect[0] if self.if_f0 != 0 and to_return_protect else 0.5
-            ),
-            "__type__": "update",
-        }
-        to_return_protect1 = {
-            "visible": self.if_f0 != 0,
-            "value": (
-                to_return_protect[1] if self.if_f0 != 0 and to_return_protect else 0.33
-            ),
-            "__type__": "update",
-        }
+        def _protect_updates():
+            defaults = (0.5, 0.33)
+            prev0 = to_return_protect[0] if len(to_return_protect) > 0 else defaults[0]
+            prev1 = to_return_protect[1] if len(to_return_protect) > 1 else defaults[1]
+            visible_flag = self.if_f0 not in (0, None)
+            return (
+                {
+                    "visible": visible_flag,
+                    "value": prev0 if visible_flag else defaults[0],
+                    "__type__": "update",
+                },
+                {
+                    "visible": visible_flag,
+                    "value": prev1 if visible_flag else defaults[1],
+                    "__type__": "update",
+                },
+            )
 
         if sid == "" or sid == []:
-            if (
-                self.hubert_model is not None
-            ):  # 考虑到轮询, 需要加个判断看是否 sid 是由有模型切换到无模型的
-                logger.info("Clean model cache")
-                del (self.net_g, self.n_spk, self.hubert_model, self.tgt_sr)  # ,cpt
-                self.hubert_model = self.net_g = self.n_spk = self.hubert_model = (
-                    self.tgt_sr
-                ) = None
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
-                ###楼下不这么折腾清理不干净
-                self.if_f0 = self.cpt.get("f0", 1)
-                self.version = self.cpt.get("version", "v1")
-                if self.version == "v1":
-                    if self.if_f0 == 1:
-                        self.net_g = SynthesizerTrnMs256NSFsid(
-                            *self.cpt["config"], is_half=self.config.is_half
-                        )
-                    else:
-                        self.net_g = SynthesizerTrnMs256NSFsid_nono(*self.cpt["config"])
-                elif self.version == "v2":
-                    if self.if_f0 == 1:
-                        self.net_g = SynthesizerTrnMs768NSFsid(
-                            *self.cpt["config"], is_half=self.config.is_half
-                        )
-                    else:
-                        self.net_g = SynthesizerTrnMs768NSFsid_nono(*self.cpt["config"])
-                del self.net_g, self.cpt
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
+            logger.info("Clearing loaded model via UI reset")
+            self.clear_loaded_model()
+            protect_updates = _protect_updates()
             return (
                 {"visible": False, "__type__": "update"},
-                {
-                    "visible": True,
-                    "value": to_return_protect0,
-                    "__type__": "update",
-                },
-                {
-                    "visible": True,
-                    "value": to_return_protect1,
-                    "__type__": "update",
-                },
+                protect_updates[0],
+                protect_updates[1],
                 "",
                 "",
             )
-        person = f'{os.getenv("weight_root")}/{sid}'
-        logger.info(f"Loading: {person}")
-
-        self.cpt = torch.load(person, map_location="cpu")
-        self.tgt_sr = self.cpt["config"][-1]
-        self.cpt["config"][-3] = self.cpt["weight"]["emb_g.weight"].shape[0]  # n_spk
-        self.if_f0 = self.cpt.get("f0", 1)
-        self.version = self.cpt.get("version", "v1")
-
-        synthesizer_class = {
-            ("v1", 1): SynthesizerTrnMs256NSFsid,
-            ("v1", 0): SynthesizerTrnMs256NSFsid_nono,
-            ("v2", 1): SynthesizerTrnMs768NSFsid,
-            ("v2", 0): SynthesizerTrnMs768NSFsid_nono,
-        }
-
-        self.net_g = synthesizer_class.get(
-            (self.version, self.if_f0), SynthesizerTrnMs256NSFsid
-        )(*self.cpt["config"], is_half=self.config.is_half)
-
-        del self.net_g.enc_q
-
-        self.net_g.load_state_dict(self.cpt["weight"], strict=False)
-        self.net_g.eval().to(self.config.device)
-        if self.config.is_half:
-            self.net_g = self.net_g.half()
-        else:
-            self.net_g = self.net_g.float()
-
-        self.pipeline = Pipeline(self.tgt_sr, self.config)
-        n_spk = self.cpt["config"][-3]
+        person = os.path.join(os.getenv("weight_root"), sid)
+        try:
+            model_info = self.load_model_by_path(person)
+        except Exception:
+            traceback.print_exc()
+            protect_updates = _protect_updates()
+            return (
+                {"visible": False, "__type__": "update"},
+                protect_updates[0],
+                protect_updates[1],
+                "",
+                "",
+            )
+        protect_updates = _protect_updates()
         index = {"value": get_index_path_from_model(sid), "__type__": "update"}
         logger.info("Select index: " + index["value"])
+        n_spk = model_info["n_spk"]
 
         return (
             (
                 {"visible": True, "maximum": n_spk, "__type__": "update"},
-                to_return_protect0,
-                to_return_protect1,
+                protect_updates[0],
+                protect_updates[1],
                 index,
                 index,
             )
@@ -158,10 +222,27 @@ class VC:
         rms_mix_rate,
         protect,
     ):
-        if input_audio_path is None:
-            return "You need to upload an audio", None
+        if not self.is_ready():
+            message = "Model is not loaded. Please load a model before converting."
+            logger.warning(message)
+            self.last_exception = message
+            return message, (None, None)
+        if not input_audio_path:
+            message = "You need to provide an input audio file"
+            logger.warning(message)
+            self.last_exception = message
+            return message, (None, None)
+        logger.info(
+            "Starting inference: model=%s, audio=%s, pitch=%s, shift=%s",
+            self.loaded_model_name,
+            input_audio_path,
+            f0_method,
+            f0_up_key,
+        )
+        logger.info("Pitch extractor method selected: %s", f0_method)
         f0_up_key = int(f0_up_key)
         try:
+            logger.info("Loading audio from %s", input_audio_path)
             audio = load_audio(input_audio_path, 16000)
             audio_max = np.abs(audio).max() / 0.95
             if audio_max > 1:
@@ -169,6 +250,7 @@ class VC:
             times = [0, 0, 0]
 
             if self.hubert_model is None:
+                logger.info("Loading hubert model for inference")
                 self.hubert_model = load_hubert(self.config)
 
             if file_index:
@@ -183,8 +265,13 @@ class VC:
             elif file_index2:
                 file_index = file_index2
             else:
-                file_index = ""  # 防止小白写错，自动帮他替换掉
+                file_index = ""  # default to empty when nothing valid is supplied
+            if file_index:
+                logger.info("Using feature index: %s", file_index)
+            else:
+                logger.info("Proceeding without feature index")
 
+            logger.info("Invoking pipeline for inference")
             audio_opt = self.pipeline.pipeline(
                 self.hubert_model,
                 self.net_g,
@@ -205,6 +292,7 @@ class VC:
                 protect,
                 f0_file,
             )
+            logger.info("Pipeline finished successfully")
             if self.tgt_sr != resample_sr >= 16000:
                 tgt_sr = resample_sr
             else:
@@ -214,15 +302,17 @@ class VC:
                 if os.path.exists(file_index)
                 else "Index not used."
             )
+            self.last_exception = None
             return (
                 "Success.\n%s\nTime:\nnpy: %.2fs, f0: %.2fs, infer: %.2fs."
                 % (index_info, *times),
                 (tgt_sr, audio_opt),
             )
-        except:
-            info = traceback.format_exc()
+        except Exception as exc:  # pylint: disable=broad-except
+            self._record_exception(exc)
+            info = self.last_exception
             logger.warning(info)
-            return info, (None, None)
+            return f"Inference failed:\n{info}", (None, None)
 
     def vc_multi(
         self,
@@ -241,10 +331,15 @@ class VC:
         protect,
         format1,
     ):
+        if not self.is_ready():
+            message = "Model is not loaded. Please load a model before batch conversion."
+            logger.warning(message)
+            yield message
+            return
         try:
             dir_path = (
                 dir_path.strip(" ").strip('"').strip("\n").strip('"').strip(" ")
-            )  # 防止小白拷路径头尾带了空格和"和回车
+            )  # trim accidental quotes or whitespace
             opt_root = opt_root.strip(" ").strip('"').strip("\n").strip('"').strip(" ")
             os.makedirs(opt_root, exist_ok=True)
             try:
