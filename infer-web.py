@@ -35,7 +35,6 @@ import threading
 import shutil
 import logging
 
-
 logging.getLogger("numba").setLevel(logging.WARNING)
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
@@ -135,6 +134,7 @@ def validate_index_path(index_path):
         return False, resolved, "Index file must end with .index."
     return True, resolved, "Index path validated."
 
+
 tmp = os.path.join(now_dir, "TEMP")
 shutil.rmtree(tmp, ignore_errors=True)
 shutil.rmtree("%s/runtime/Lib/site-packages/infer_pack" % (now_dir), ignore_errors=True)
@@ -177,13 +177,13 @@ def collect_diagnostics(audio_path="", index_path="", pitch_extractor=""):
         "rmvpe_loaded": runtime_state.get("rmvpe_loaded"),
         "last_exception": runtime_state.get("last_exception"),
         "audio_path": audio_resolved,
-        "audio_path_exists": os.path.exists(audio_resolved)
-        if audio_resolved
-        else False,
+        "audio_path_exists": (
+            os.path.exists(audio_resolved) if audio_resolved else False
+        ),
         "index_path": index_resolved,
-        "index_path_exists": os.path.exists(index_resolved)
-        if index_resolved
-        else False,
+        "index_path_exists": (
+            os.path.exists(index_resolved) if index_resolved else False
+        ),
         "pitch_extractor": pitch_extractor,
     }
     return diagnostics
@@ -316,7 +316,9 @@ def process_index_input(text_value, dropdown_value, state):
 
 
 def process_pitch_change(pitch_value, state):
-    updates = {"pitch_extractor": pitch_value or DEFAULT_INFERENCE_STATE["pitch_extractor"]}
+    updates = {
+        "pitch_extractor": pitch_value or DEFAULT_INFERENCE_STATE["pitch_extractor"]
+    }
     summary, new_state = update_status_state(state, **updates)
     diagnostics = collect_diagnostics(
         audio_path=new_state.get("audio_path"),
@@ -362,7 +364,9 @@ def handle_model_load_ui(model_choice, manual_path, state):
     detected_index = ""
     resolved_model = result.get("resolved_model_path")
     if result["ok"] and resolved_model:
-        detected_index = get_index_path_from_model(os.path.basename(resolved_model)) or ""
+        detected_index = (
+            get_index_path_from_model(os.path.basename(resolved_model)) or ""
+        )
     dropdown_single = gr.update()
     dropdown_batch = gr.update()
     if detected_index and not (state and state.get("index_text")):
@@ -481,11 +485,7 @@ def handle_single_inference(
         resolved_index_candidate
     )
     audio_valid, resolved_audio, audio_message = validate_audio_path(input_audio_path)
-    dropdown_effective = (
-        ""
-        if resolved_index
-        else normalize_path(file_index_dropdown)
-    )
+    dropdown_effective = "" if resolved_index else normalize_path(file_index_dropdown)
     new_state_updates = {
         "audio_path": resolved_audio,
         "audio_valid": audio_valid,
@@ -507,10 +507,14 @@ def handle_single_inference(
         summary, new_state = update_status_state(new_state, status_message=message)
         return message, None, summary, message, diagnostics, new_state
     if not audio_valid:
-        summary, new_state = update_status_state(new_state, status_message=audio_message)
+        summary, new_state = update_status_state(
+            new_state, status_message=audio_message
+        )
         return audio_message, None, summary, audio_message, diagnostics, new_state
     if not valid_index:
-        summary, new_state = update_status_state(new_state, status_message=index_message)
+        summary, new_state = update_status_state(
+            new_state, status_message=index_message
+        )
         return index_message, None, summary, index_message, diagnostics, new_state
     try:
         info, audio_result = vc.vc_single(
@@ -1208,7 +1212,9 @@ def train_index(exp_dir1, version19):
         )
         infos.append("Linked index to external folder %s" % (outside_index_root))
     except:
-        infos.append("Failed to link index to external folder %s" % (outside_index_root))
+        infos.append(
+            "Failed to link index to external folder %s" % (outside_index_root)
+        )
 
     # faiss.write_index(index, '%s/added_IVF%s_Flat_FastScan_%s.index'%(exp_dir,n_ivf,version19))
     # infos.append("Successfully built added_IVF%s_Flat_FastScan_%s.index"%(n_ivf,version19))
@@ -1274,7 +1280,9 @@ def train1key(
         version19,
     )
     yield get_info_str(
-        i18n("Training complete. Check the console or experiment train.log for details.")
+        i18n(
+            "Training complete. Check the console or experiment train.log for details."
+        )
     )
 
     # Step 3b: train index
@@ -1361,7 +1369,9 @@ with gr.Blocks(title="RVC WebUI") as app:
                     with gr.Row():
                         with gr.Column():
                             vc_transform0 = gr.Number(
-                                label=i18n("Pitch shift (semitones, +12/-12 one octave)"),
+                                label=i18n(
+                                    "Pitch shift (semitones, +12/-12 one octave)"
+                                ),
                                 value=0,
                             )
                             input_audio0 = gr.Textbox(
@@ -1403,7 +1413,9 @@ with gr.Blocks(title="RVC WebUI") as app:
                             resample_sr0 = gr.Slider(
                                 minimum=0,
                                 maximum=48000,
-                                label=i18n("Post-process resample rate (0 keeps native)"),
+                                label=i18n(
+                                    "Post-process resample rate (0 keeps native)"
+                                ),
                                 value=0,
                                 step=1,
                                 interactive=True,
@@ -1577,9 +1589,7 @@ with gr.Blocks(title="RVC WebUI") as app:
                         filter_radius1 = gr.Slider(
                             minimum=0,
                             maximum=7,
-                            label=i18n(
-                                "Median filter radius for harvest F0"
-                            ),
+                            label=i18n("Median filter radius for harvest F0"),
                             value=3,
                             step=1,
                             interactive=True,
@@ -1593,14 +1603,14 @@ with gr.Blocks(title="RVC WebUI") as app:
                         )
                 with gr.Row():
                     dir_input = gr.Textbox(
-                        label=i18n(
-                            "Input folder containing audio to convert"
-                        ),
+                        label=i18n("Input folder containing audio to convert"),
                         placeholder=MAC_PLACEHOLDERS["dir"],
                     )
                     inputs = gr.File(
                         file_count="multiple",
-                        label=i18n("Or upload multiple files (folder input takes priority)"),
+                        label=i18n(
+                            "Or upload multiple files (folder input takes priority)"
+                        ),
                     )
 
                 with gr.Row():
@@ -1704,7 +1714,12 @@ with gr.Blocks(title="RVC WebUI") as app:
                 test_paths_button.click(
                     fn=handle_test_paths,
                     inputs=[input_audio0, file_index1, file_index2, inference_state],
-                    outputs=[status_summary, model_status, diagnostics_output, inference_state],
+                    outputs=[
+                        status_summary,
+                        model_status,
+                        diagnostics_output,
+                        inference_state,
+                    ],
                     api_name="infer_test_paths",
                 )
         with gr.TabItem(i18n("Vocal / Accompaniment Separation")):
@@ -1722,7 +1737,9 @@ with gr.Blocks(title="RVC WebUI") as app:
                         )
                         wav_inputs = gr.File(
                             file_count="multiple",
-                            label=i18n("Or upload multiple files (folder input preferred)"),
+                            label=i18n(
+                                "Or upload multiple files (folder input preferred)"
+                            ),
                         )
                     with gr.Column():
                         model_choose = gr.Dropdown(
@@ -1836,9 +1853,7 @@ with gr.Blocks(title="RVC WebUI") as app:
                 with gr.Row():
                     with gr.Column():
                         gpus6 = gr.Textbox(
-                            label=i18n(
-                                "GPU IDs for feature extraction (e.g. 0-1-2)"
-                            ),
+                            label=i18n("GPU IDs for feature extraction (e.g. 0-1-2)"),
                             value=gpus,
                             interactive=True,
                             visible=F0GPUVisible,
@@ -1864,7 +1879,9 @@ with gr.Blocks(title="RVC WebUI") as app:
                             visible=F0GPUVisible,
                         )
                     but2 = gr.Button(i18n("Extract features"), variant="primary")
-                    info2 = gr.Textbox(label=i18n("Status / logs"), value="", max_lines=8)
+                    info2 = gr.Textbox(
+                        label=i18n("Status / logs"), value="", max_lines=8
+                    )
                     f0method8.change(
                         fn=change_f0_method,
                         inputs=[f0method8],
@@ -1960,16 +1977,16 @@ with gr.Blocks(title="RVC WebUI") as app:
                         [f0method8, gpus_rmvpe, pretrained_G14, pretrained_D15],
                     )
                     gpus16 = gr.Textbox(
-                        label=i18n(
-                            "GPU IDs for training (e.g. 0-1-2)"
-                        ),
+                        label=i18n("GPU IDs for training (e.g. 0-1-2)"),
                         value=gpus,
                         interactive=True,
                     )
                     but3 = gr.Button(i18n("Train model"), variant="primary")
                     but4 = gr.Button(i18n("Train feature index"), variant="primary")
                     but5 = gr.Button(i18n("One-click training"), variant="primary")
-                    info3 = gr.Textbox(label=i18n("Status / logs"), value="", max_lines=10)
+                    info3 = gr.Textbox(
+                        label=i18n("Status / logs"), value="", max_lines=10
+                    )
                     but3.click(
                         click_train,
                         [
@@ -2068,7 +2085,9 @@ with gr.Blocks(title="RVC WebUI") as app:
                     )
                 with gr.Row():
                     but6 = gr.Button(i18n("Merge"), variant="primary")
-                    info4 = gr.Textbox(label=i18n("Status / logs"), value="", max_lines=8)
+                    info4 = gr.Textbox(
+                        label=i18n("Status / logs"), value="", max_lines=8
+                    )
                 but6.click(
                     merge,
                     [
@@ -2106,7 +2125,9 @@ with gr.Blocks(title="RVC WebUI") as app:
                     )
                 with gr.Row():
                     but7 = gr.Button(i18n("Update info"), variant="primary")
-                    info5 = gr.Textbox(label=i18n("Status / logs"), value="", max_lines=8)
+                    info5 = gr.Textbox(
+                        label=i18n("Status / logs"), value="", max_lines=8
+                    )
                 but7.click(
                     change_info,
                     [ckpt_path0, info_, name_to_save1],
@@ -2115,14 +2136,18 @@ with gr.Blocks(title="RVC WebUI") as app:
                 )
             with gr.Group():
                 gr.Markdown(
-                    value=i18n("Inspect model metadata (weights folder checkpoints only)")
+                    value=i18n(
+                        "Inspect model metadata (weights folder checkpoints only)"
+                    )
                 )
                 with gr.Row():
                     ckpt_path1 = gr.Textbox(
                         label=i18n("Model path"), value="", interactive=True
                     )
                     but8 = gr.Button(i18n("Inspect"), variant="primary")
-                    info6 = gr.Textbox(label=i18n("Status / logs"), value="", max_lines=8)
+                    info6 = gr.Textbox(
+                        label=i18n("Status / logs"), value="", max_lines=8
+                    )
                 but8.click(show_info, [ckpt_path1], info6, api_name="ckpt_show")
             with gr.Group():
                 gr.Markdown(
@@ -2164,7 +2189,9 @@ with gr.Blocks(title="RVC WebUI") as app:
                         interactive=True,
                     )
                     but9 = gr.Button(i18n("Extract"), variant="primary")
-                    info7 = gr.Textbox(label=i18n("Status / logs"), value="", max_lines=8)
+                    info7 = gr.Textbox(
+                        label=i18n("Status / logs"), value="", max_lines=8
+                    )
                     ckpt_path2.change(
                         change_info_, [ckpt_path2], [sr__, if_f0__, version_1]
                     )

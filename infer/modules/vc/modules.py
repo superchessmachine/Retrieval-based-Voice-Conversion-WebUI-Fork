@@ -97,7 +97,9 @@ class VC:
             selected_class = synthesizer_class.get(
                 (self.version, self.if_f0), SynthesizerTrnMs256NSFsid
             )
-            self.net_g = selected_class(*self.cpt["config"], is_half=self.config.is_half)
+            self.net_g = selected_class(
+                *self.cpt["config"], is_half=self.config.is_half
+            )
             del self.net_g.enc_q
             self.net_g.load_state_dict(self.cpt["weight"], strict=False)
             self.net_g.eval().to(self.config.device)
@@ -126,8 +128,7 @@ class VC:
         """Return a snapshot of current runtime state for diagnostics."""
         rmvpe_ready = (
             hasattr(self.pipeline, "model_rmvpe")
-            and getattr(self.pipeline, "model_rmvpe")
-            is not None
+            and getattr(self.pipeline, "model_rmvpe") is not None
             if self.pipeline is not None
             else False
         )
@@ -143,7 +144,9 @@ class VC:
         }
 
     def is_ready(self):
-        return self.model_loaded and self.pipeline is not None and self.net_g is not None
+        return (
+            self.model_loaded and self.pipeline is not None and self.net_g is not None
+        )
 
     def get_vc(self, sid, *to_return_protect):
         logger.info("Get sid: " + sid)
@@ -332,7 +335,9 @@ class VC:
         format1,
     ):
         if not self.is_ready():
-            message = "Model is not loaded. Please load a model before batch conversion."
+            message = (
+                "Model is not loaded. Please load a model before batch conversion."
+            )
             logger.warning(message)
             yield message
             return
